@@ -135,6 +135,12 @@ public final class OpenFiles: @unchecked Sendable {
 
 @discardableResult
 public func run(_ exe: String, _ args: [String], cwd: String? = nil, timeout: Double = 120) -> String {
+    runWithStatus(exe, args, cwd: cwd, timeout: timeout).out
+}
+
+/// run(), plus the exit status: -1 if it didn't start, non-zero if it failed or timed out.
+public func runWithStatus(_ exe: String, _ args: [String], cwd: String? = nil,
+                          timeout: Double = 120) -> (out: String, status: Int32) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
@@ -142,7 +148,7 @@ public func run(_ exe: String, _ args: [String], cwd: String? = nil, timeout: Do
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { return "" }
+    do { try p.run() } catch { return ("", -1) }
     var data = Data()
     let group = DispatchGroup()
     group.enter()
@@ -151,7 +157,7 @@ public func run(_ exe: String, _ args: [String], cwd: String? = nil, timeout: Do
     }
     if group.wait(timeout: .now() + timeout) == .timedOut { p.terminate(); group.wait() }
     p.waitUntilExit()
-    return String(decoding: data, as: UTF8.self)
+    return (String(decoding: data, as: UTF8.self), p.terminationStatus)
 }
 
 @discardableResult

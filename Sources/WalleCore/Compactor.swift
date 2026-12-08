@@ -94,6 +94,10 @@ public enum Compactor {
             if let (proc, f) = open.holder(under: scope) { throw CompactError.guardFailed("\(proc) has \(tilde(f)) open") }
         }
         if c.needsForce && !force { throw CompactError.guardFailed("write-protected; rerun with --force if you mean it") }
+        // Tracked files are source, whichever rule (or older scan) proposed them.
+        for p in c.action.removes where exists(p) {
+            if let g = Guard.untracked(p) { throw CompactError.guardFailed("\(tilde(p)): \(g.detail)") }
+        }
         // Quiet window again: something may have been written since the scan.
         let quietRules: Set<String> = ["agent.scratch", "agent.stale-output", "codex.undo", "codex.worktrees", "agent.transcripts", "analyst.find"]
         if quietRules.contains(c.rule) {

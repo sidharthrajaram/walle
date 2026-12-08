@@ -52,17 +52,8 @@ public enum Scanner {
         // A path inside another candidate is already covered.
         all.sort { $0.bytes > $1.bytes }
         var kept: [Candidate] = []
-        // Only removals cover what's under them; a git prune or clone-merge of a folder doesn't.
-        func removes(_ a: Action) -> [String] {
-            switch a {
-            case .remove(let p): return p
-            case .empty(let d): return [d]
-            case .many(let xs): return xs.flatMap(removes)
-            default: return []
-            }
-        }
         for c in all where !kept.contains(where: { k in
-            removes(k.action).contains { t in c.action.touched.allSatisfy { $0 == t || $0.hasPrefix(t + "/") } }
+            k.action.removes.contains { t in c.action.touched.allSatisfy { $0 == t || $0.hasPrefix(t + "/") } }
         }) { kept.append(c) }
 
         var ready = Scanner.group(kept.filter(\.cleared))

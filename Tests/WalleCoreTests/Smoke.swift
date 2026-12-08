@@ -123,4 +123,54 @@ final class WalleCoreTests: XCTestCase {
         Verdicts.apply(ready: &ready, held: &held, directive: Directive())
         XCTAssertEqual(ready.count, 1, "grew a lot: ask again")
     }
+
+    /// A repo with tracked source in src/ and git-ignored output in src/node_modules/ and build/.
+    func makeRepo() -> String {
+        let repo = tmp + "/repo"
+        for f in ["src/main.ts", "src/node_modules/dep/index.js", "build/out.js"] { _ = write("repo/" + f, age: 30 * 86400) }
+        try! "node_modules/\nbuild/\n".write(toFile: repo + "/.gitignore", atomically: true, encoding: .utf8)
+        WalleCore.run("/usr/bin/git", ["-C", repo, "init", "-q"])
+        WalleCore.run("/usr/bin/git", ["-C", repo, "add", "-A"])  // ls-files reads the index: no commit needed
+        return repo
+    }
+
+    func testUntrackedGuard() {
+        let repo = makeRepo()
+        XCTAssertEqual(Guard.untracked(repo + "/src")?.ok, false, "tracked source inside a repo")
+        XCTAssertEqual(Guard.untracked(repo + "/src/main.ts")?.ok, false)
+        XCTAssertNil(Guard.untracked(repo + "/build"), "ignored output stays a candidate")
+        XCTAssertNil(Guard.untracked(repo + "/src/node_modules"))
+        XCTAssertNil(Guard.untracked(repo), "the repo itself: gitSafe checks it")
+        XCTAssertNil(Guard.untracked(write("loose/file")), "outside any work tree")
+        try! FileManager.default.createSymbolicLink(atPath: tmp + "/link", withDestinationPath: repo + "/src")
+        XCTAssertEqual(Guard.untracked(tmp + "/link")?.ok, false, "a symlink to tracked source")
+        XCTAssertEqual(Guard.untracked(tmp + "/link/main.ts")?.ok, false, "through a symlinked parent")
+        if exists(repo + "/SRC") {  // case-insensitive volume
+            rename(repo + "/src", repo + "/Src")
+            XCTAssertEqual(Guard.untracked(repo + "/Src")?.ok, false, "renamed on disk, the index still says src")
+            rename(repo + "/Src", repo + "/src")
+        }
+        WalleCore.run("/usr/bin/git", ["init", "--bare", "-q", repo + "/fix.git"])
+        WalleCore.run("/usr/bin/git", ["-C", repo, "add", "fix.git"])
+        XCTAssertEqual(Guard.untracked(repo + "/fix.git/config")?.ok, false, "a tracked bare repo: the checkout answers")
+        let ctx = Context(directive: Directive(), open: OpenFiles(load: false))
+        let proofs = Guard.standard(repo + "/src", WalleCore.measure(repo + "/src"), ctx)
+        XCTAssertTrue(proofs.contains { !$0.ok && $0.check == "git" }, "held back at scan")
+        try! "broken".write(toFile: repo + "/.git/index", atomically: true, encoding: .utf8)
+        XCTAssertEqual(Guard.untracked(repo + "/build")?.ok, false, "git can't answer: hold back")
+    }
+
+    func testRecheckRefusesTrackedFiles() {
+        let repo = makeRepo()
+        func clean(_ a: Action) -> Bool {
+            let c = Candidate(rule: "agent.stale-output", title: "t", path: repo, bytes: 1, tier: .judgment, agent: .claude,
+                              why: "", action: a, proofs: [Proof(true, "quiet", "")])
+            return Compactor.run(c, hold: false, directive: Directive(), open: OpenFiles(load: false)).ok
+        }
+        XCTAssertFalse(clean(.remove(paths: [repo + "/src"])))
+        XCTAssertFalse(clean(.many([.remove(paths: [repo + "/build"]), .empty(dir: repo + "/src")])), "inside a batch too")
+        XCTAssertTrue(exists(repo + "/src/main.ts") && exists(repo + "/build"))
+        XCTAssertTrue(clean(.remove(paths: [repo + "/build"])), "ignored output still goes")
+        XCTAssertFalse(exists(repo + "/build"))
+    }
 }

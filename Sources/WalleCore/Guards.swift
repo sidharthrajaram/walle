@@ -95,6 +95,30 @@ public enum Guard {
         return Proof(true, "unprotected", "not on your protect list")
     }
 
+    /// Inside a git work tree, git tracks nothing at or under the path: tracked files are
+    /// someone's source, not agent output. nil outside any work tree (no git process starts)
+    /// and when git tracks nothing there; fails when git can't answer.
+    public static func untracked(_ path: String) -> Proof? {
+        guard let real = realpath(path, nil) else { return nil }
+        let full = String(cString: real)
+        free(real)
+        guard !(full + "/").contains("/.git/") else { return nil }
+        var top = (full as NSString).deletingLastPathComponent
+        while !exists(top + "/.git") {
+            let up = (top as NSString).deletingLastPathComponent
+            if up == top { return nil }
+            top = up
+        }
+        // Ask from `top`, not the parent: inside a bare repo nested in the checkout, git would read its empty index.
+        // icase: after a case-only rename the disk says `Src` while the index still says `src`.
+        let spec = ":(literal,icase)" + full.dropFirst(top.count).drop { $0 == "/" }
+        let (out, status) = runWithStatus("/usr/bin/git", ["--no-optional-locks", "-C", top, "ls-files", "--", spec], timeout: 30)
+        guard status == 0 else { return Proof(false, "git", "inside \(tilde(top)), but git can't say what it tracks here") }
+        let n = out.split(separator: "\n").count
+        if n == 0 { return nil }
+        return Proof(false, "git", "git tracks \(n) file\(n == 1 ? "" : "s") here: source, not agent output")
+    }
+
     /// For anything containing a git work tree: no uncommitted or unpushed work.
     public static func gitSafe(_ path: String) -> Proof? {
         let trees = findGitDirs(roots: [path], maxDepth: 4).map { ($0 as NSString).deletingLastPathComponent }
@@ -155,6 +179,7 @@ public enum Guard {
         if quiet { p.append(Guard.quiet(info, ctx, window: window)) }
         p.append(Guard.idle(path, ctx))
         p.append(Guard.unprotected(path, ctx))
+        if let u = Guard.untracked(path) { p.append(u) }
         if git, let g = Guard.gitSafe(path) { p.append(g) }
         return p
     }

@@ -79,6 +79,16 @@ public enum Action: Codable, Sendable, Equatable {
         case .many(let a): return a.flatMap(\.touched)
         }
     }
+
+    /// Paths this action deletes with everything under them; a git prune or clone-merge doesn't.
+    public var removes: [String] {
+        switch self {
+        case .remove(let p): return p
+        case .empty(let d): return [d]
+        case .many(let a): return a.flatMap(\.removes)
+        case .cloneMerge, .gitPrune: return []
+        }
+    }
 }
 
 /// One proof point: a check walle ran, and whether it passed.
