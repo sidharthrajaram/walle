@@ -25,6 +25,8 @@ let cells: [Cell] = svg.components(separatedBy: "<rect").dropFirst().compactMap 
 guard !cells.isEmpty else { FileHandle.standardError.write("no cells in svg\n".data(using: .utf8)!); exit(1) }
 let artW = cells.map { $0.x + $0.w }.max()!, artH = cells.map { $0.y + $0.h }.max()!
 
+func rgb(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) -> NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
+
 func png(_ px: Int) -> Data {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
                                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -35,19 +37,55 @@ func png(_ px: Int) -> Data {
     let S = Double(px)
     // macOS icon grid: the tile is ~80% of the canvas, corner radius ~22.5% of the tile.
     let inset = S * 0.1, tile = NSRect(x: inset, y: inset, width: S - 2 * inset, height: S - 2 * inset)
-    let shape = NSBezierPath(roundedRect: tile, xRadius: tile.width * 0.225, yRadius: tile.width * 0.225)
-    NSGradient(starting: NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1),
-               ending: NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 1))!.draw(in: shape, angle: -90)
-    // Mascot: 62% of the tile wide, centred; cells snap to whole pixels so they stay crisp.
+    let radius = tile.width * 0.225
+    let shape = NSBezierPath(roundedRect: tile, xRadius: radius, yRadius: radius)
+
+    // 1. Soft drop shadow under the tile.
+    NSGraphicsContext.saveGraphicsState()
+    let drop = NSShadow()
+    drop.shadowColor = rgb(0, 0, 0, 0.45); drop.shadowBlurRadius = S * 0.03; drop.shadowOffset = NSSize(width: 0, height: -S * 0.012)
+    drop.set(); rgb(0, 0, 0).setFill(); shape.fill()
+    NSGraphicsContext.restoreGraphicsState()
+
+    // 2. Body: graphite at the top falling to black, lit from above.
+    NSGradient(colors: [rgb(0.22, 0.22, 0.24), rgb(0.07, 0.07, 0.08), rgb(0.01, 0.01, 0.01)],
+               atLocations: [0, 0.55, 1], colorSpace: .sRGB)!.draw(in: shape, angle: -90)
+
+    // 3. Glassy sheen across the top half, clipped to the tile.
+    NSGraphicsContext.saveGraphicsState()
+    shape.addClip()
+    let sheen = NSBezierPath(ovalIn: NSRect(x: tile.minX - tile.width * 0.25, y: tile.midY - tile.height * 0.05,
+                                            width: tile.width * 1.5, height: tile.height * 1.1))
+    NSGradient(starting: rgb(1, 1, 1, 0.13), ending: rgb(1, 1, 1, 0.0))!.draw(in: sheen, angle: -90)
+    NSGraphicsContext.restoreGraphicsState()
+
+    // 4. Mascot: 62% of the tile wide, centred; cells snap to whole pixels so they stay crisp.
+    //    Like the menu bar icon: one colour, visor and belly light see-through.
     let scale = tile.width * 0.62 / artW
     let ox = tile.midX - artW * scale / 2, oy = tile.midY - artH * scale / 2
-    // Like the menu bar icon: one colour, the robot in white with visor and belly light see-through.
-    NSColor.white.setFill()
+    let robot = NSBezierPath()
     for c in cells where !c.cutout {
         // SVG y grows down, AppKit's grows up.
-        NSRect(x: (ox + c.x * scale).rounded(), y: (oy + (artH - c.y - c.h) * scale).rounded(),
-               width: (c.w * scale).rounded(.up), height: (c.h * scale).rounded(.up)).fill()
+        robot.appendRect(NSRect(x: (ox + c.x * scale).rounded(), y: (oy + (artH - c.y - c.h) * scale).rounded(),
+                                width: (c.w * scale).rounded(.up), height: (c.h * scale).rounded(.up)))
     }
+    robot.windingRule = .nonZero
+    // it casts a soft shadow onto the tile, so it floats a little
+    NSGraphicsContext.saveGraphicsState()
+    let lift = NSShadow()
+    lift.shadowColor = rgb(0, 0, 0, 0.6); lift.shadowBlurRadius = S * 0.025; lift.shadowOffset = NSSize(width: 0, height: -S * 0.015)
+    lift.set(); rgb(1, 1, 1).setFill(); robot.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    // and is lit from above: bright white falling to a cool pale grey
+    NSGradient(starting: rgb(1, 1, 1), ending: rgb(0.80, 0.81, 0.85))!.draw(in: robot, angle: -90)
+
+    // 5. Hairline rim: catches light at the top edge, fades out toward the bottom.
+    let w = max(1, S * 0.006)
+    let ring = NSBezierPath(roundedRect: tile, xRadius: radius, yRadius: radius)
+    ring.append(NSBezierPath(roundedRect: tile.insetBy(dx: w, dy: w), xRadius: radius - w, yRadius: radius - w))
+    ring.windingRule = .evenOdd
+    NSGradient(starting: rgb(1, 1, 1, 0.35), ending: rgb(1, 1, 1, 0.04))!.draw(in: ring, angle: -90)
+
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
 }
