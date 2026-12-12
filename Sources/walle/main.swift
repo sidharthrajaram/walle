@@ -423,9 +423,11 @@ func cmdWhy(_ a: Args) {
     let sp = Spinner(); sp.start("measuring \(tilde(path))")
     let ctx = Context(directive: dir)
     let info = measure(path)
-    var proofs = Guard.standard(path, info, ctx, git: true)
-    if let w = Guard.writable(info, allowed: false) { proofs.append(w) }
     let claim = LastScan.load().first { c in c.action.touched.contains { path == $0 || path.hasPrefix($0 + "/") } }
+    // A rule that claims the path judged it with its own checks (git.garbage: 1h, read-only by design);
+    // show those, not generic ones that would contradict the scan.
+    var proofs = claim?.proofs ?? Guard.standard(path, info, ctx, git: true)
+    if claim == nil, let w = Guard.writable(info, allowed: false) { proofs.append(w) }
     sp.stop()
     if a.json {
         struct W: Encodable { let path: String; let bytes: Int64; let files: Int; let newest: Date; let newestPath: String; let proofs: [Proof]; let claimedBy: Candidate? }

@@ -123,4 +123,42 @@ final class WalleCoreTests: XCTestCase {
         Verdicts.apply(ready: &ready, held: &held, directive: Directive())
         XCTAssertEqual(ready.count, 1, "grew a lot: ask again")
     }
+
+    /// Codex's turn-diff capture `git add`s the whole folder before each turn; when that dies it
+    /// leaves a half-written tmp_pack behind. walle should say Codex did it, and say what stops it.
+    func testCodexTurnSnapshotLeftoversAreAttributedToCodex() {
+        func repo(_ name: String, codex: Bool) -> String {
+            let g = tmp + "/\(name)/.git"
+            if codex { _ = write("\(name)/.git/refs/codex/turn-diffs/checkpoints/a/b/1/c", 41) }
+            _ = write("\(name)/.git/objects/pack/tmp_pack_old1", 6 << 20, age: 3 * 3600)
+            _ = write("\(name)/.git/objects/pack/tmp_pack_old2", 6 << 20, age: 2 * 3600)
+            _ = write("\(name)/.git/objects/pack/tmp_pack_live", 6 << 20, age: 300)
+            return g
+        }
+        let codexRepo = repo("snap", codex: true), plainRepo = repo("plain", codex: false)
+        let ctx = Context(directive: Directive(), open: OpenFiles(load: false))
+        ctx.footprint = Footprint(workspaces: [], scratchRefs: [:], installed: [:])
+        ctx.repos = [codexRepo, plainRepo]
+        let rule = GitGarbageRule()
+
+        let found = rule.scan(ctx)
+        XCTAssertEqual(found.count, 2)
+        let snap = found.first { $0.path.hasSuffix("/snap") }!, plain = found.first { $0.path.hasSuffix("/plain") }!
+        XCTAssertEqual(snap.agent, .codex)
+        XCTAssertEqual(plain.agent, .git)
+        XCTAssertEqual(snap.action.touched.count, 2, "the pack written 5 min ago may still be live")
+        XCTAssertFalse(snap.action.touched.contains { $0.hasSuffix("tmp_pack_live") })
+        XCTAssertFalse(snap.needsForce)
+
+        let advice = rule.advise(ctx)
+        XCTAssertEqual(advice.first { $0.agent == .codex }?.title.contains("Codex"), true)
+        XCTAssertEqual(advice.first { $0.agent == .git }?.fix.hasPrefix("Nothing for you to do"), true)
+
+        // packed refs count too
+        try! FileManager.default.removeItem(atPath: codexRepo + "/refs/codex")
+        XCTAssertFalse(hasCodexSnapshots(codexRepo))
+        FileManager.default.createFile(atPath: codexRepo + "/packed-refs",
+                                       contents: "# pack-refs\n\(String(repeating: "0", count: 40)) refs/codex/turn-diffs/checkpoints/x\n".data(using: .utf8))
+        XCTAssertTrue(hasCodexSnapshots(codexRepo))
+    }
 }
