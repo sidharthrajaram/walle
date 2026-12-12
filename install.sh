@@ -102,12 +102,24 @@ done
 if [[ "$ARGS" != *" --no-app "* && -d "$PKG/walle.app" ]]; then
   mkdir -p "$APP_DIR"
   pkill -x WalleBar 2>/dev/null || true
+  # Stage under a new name, then swap: the app gets fresh files instead of overwriting the old ones,
+  # which macOS may still have cached signatures for.
+  rm -rf "$APP_DIR/.walle.app.new"
+  cp -R "$PKG/walle.app" "$APP_DIR/.walle.app.new"
+  xattr -dr com.apple.quarantine "$APP_DIR/.walle.app.new" 2>/dev/null || true
   rm -rf "$APP_DIR/walle.app"
-  cp -R "$PKG/walle.app" "$APP_DIR/walle.app"
-  xattr -dr com.apple.quarantine "$APP_DIR/walle.app" 2>/dev/null || true
+  mv "$APP_DIR/.walle.app.new" "$APP_DIR/walle.app"
   if [[ -f "$LOGIN_PLIST" ]]; then
-    launchctl kickstart -k "gui/$(id -u)/ai.walle.bar" 2>/dev/null || true
-    say "menu bar app updated and restarted"
+    # Right after an update macOS can still refuse the new binary once (code-signing check).
+    # Don't claim it restarted: check, and retry a few times.
+    up=""
+    for _ in 1 2 3; do
+      launchctl kickstart -k "gui/$(id -u)/ai.walle.bar" 2>/dev/null || true
+      sleep 2   # a refused launch dies within a moment; still alive after this means it's up
+      pgrep -x WalleBar >/dev/null && { up=1; break; }
+    done
+    if [[ -n "$up" ]]; then say "menu bar app updated and restarted"
+    else say "menu bar app updated, but didn't start; open it from ~/Applications/walle.app"; fi
   else
     say "menu bar app → $APP_DIR/walle.app (setup asks before turning it on)"
   fi
