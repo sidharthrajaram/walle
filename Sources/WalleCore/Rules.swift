@@ -23,7 +23,7 @@ public enum Rules {
         ClaudeVersionsRule(), ClaudeTmpRule(), ScratchRule(),
         GitGarbageRule(), GitUnreachableRule(), CodexUndoStoreRule(), CodexWorktreeRule(),
         VersionStoreRule(), SessionStoreRule(), TranscriptRule(),
-        DuplicateRule(), StaleWorkRule(),
+        DuplicateRule(), StaleWorkRule(), StaleDepsRule(),
     ]
 }
 
@@ -538,5 +538,68 @@ struct StaleWorkRule: Rule {
             visit(w.path, 1)
         }
         return out
+    }
+}
+
+// MARK: - installed dependencies (deep)
+
+/// node_modules and Python venvs an agent installed in a project nobody has touched since.
+struct StaleDepsRule: Rule {
+    let id = "agent.deps"
+    let summary = "dependencies agents installed in projects untouched for N days"
+    let deep = true
+
+    struct Kind { let dir: String, manifests: [String], locks: [String] }
+
+    static let python = (manifests: ["pyproject.toml", "requirements.txt", "setup.py"],
+                         locks: ["uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock"])
+    static let kinds = [
+        Kind(dir: "node_modules", manifests: ["package.json"],
+             locks: ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]),
+        Kind(dir: ".venv", manifests: python.manifests, locks: python.locks),
+        Kind(dir: "venv", manifests: python.manifests, locks: python.locks),
+    ]
+
+    func scan(_ ctx: Context) -> [Candidate] {
+        guard ctx.directive.enabled(id) else { return [] }
+        let names = Set(StaleDepsRule.kinds.map(\.dir))
+        var out: [Candidate] = []
+        func visit(_ dir: String, _ w: Workspace, _ depth: Int) {
+            for k in StaleDepsRule.kinds where isDir(dir + "/" + k.dir) && k.manifests.contains(where: { exists(dir + "/" + $0) }) {
+                if let c = candidate(project: dir, k, w, ctx) { out.append(c) }
+            }
+            guard depth < 3 else { return }
+            for c in children(dir) where isDir(c) {
+                let n = (c as NSString).lastPathComponent
+                if !n.hasPrefix("."), !names.contains(n), ctx.directive.isProtected(c) == nil { visit(c, w, depth + 1) }
+            }
+        }
+        for w in ctx.footprint.deepWorkspaces where !w.agents.isDisjoint(with: [.claude, .codex])
+            && isDir(w.path) && ctx.directive.isProtected(w.path) == nil {
+            ctx.progress("looking for installed dependencies in \(tilde(w.path))")
+            visit(w.path, w, 0)
+        }
+        return out
+    }
+
+    func candidate(project: String, _ k: Kind, _ w: Workspace, _ ctx: Context) -> Candidate? {
+        let dep = project + "/" + k.dir
+        // Not provably installed while an agent worked here? Not walle's business.
+        guard let born = birthtime(dep), born >= w.firstSeen,
+              run("/usr/bin/git", ["-C", project, "ls-files", "--", k.dir], timeout: 30).isEmpty else { return nil }
+        let size = ctx.info(dep)
+        guard size.bytes >= 100 * MB else { return nil }
+        let window = ctx.directive.staleDays * 86400
+        let tree = ctx.info(project)
+        let agent = ctx.footprint.agentFor(dep) ?? .unknown
+        let lock = k.locks.first { exists(project + "/" + $0) }
+        return Candidate(rule: id, title: "\(k.dir) in \((project as NSString).lastPathComponent)", path: dep, bytes: size.bytes,
+                         tier: lock == nil ? .judgment : .regenerable, agent: agent,
+                         why: lock.map { "installed for a project nobody has touched in \(Int(ctx.directive.staleDays))+ days; reinstalls from \($0)" }
+                            ?? "no lockfile, so a reinstall may pick different versions",
+                         action: .remove(paths: [dep]),
+                         proofs: [Proof(true, "agent", "created \(age(born, now: ctx.now)) ago, after \(agent.label) began working in \(tilde(w.path)) (\(age(w.firstSeen, now: ctx.now)) ago)"),
+                                  Guard.quiet(tree, ctx, window: window), Guard.idle(project, ctx), Guard.unprotected(dep, ctx)],
+                         newest: tree.newest, newestPath: tree.newestPath)
     }
 }

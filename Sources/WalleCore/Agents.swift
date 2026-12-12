@@ -12,6 +12,9 @@ public struct Workspace: Codable, Sendable, Hashable {
     public var sessions: Int
     /// Home, ~/Desktop, ~/Documents… An agent ran there, but most of what's inside isn't its output.
     public var broad: Bool
+    /// Earliest agent session record for this folder that still exists. Anything created before it
+    /// can't be shown to be an agent's.
+    public var firstSeen: Date = .distantFuture
 }
 
 public struct Footprint: Sendable {
@@ -61,7 +64,7 @@ public enum Footprints {
     public static func discover(days: Double = 60, scratchDays: Double = 10, directive: Directive) -> Footprint {
         var ws: [String: Workspace] = [:]
         let since = Date().addingTimeInterval(-days * 86400)
-        func add(_ raw: String, _ agent: Agent, _ at: Date) {
+        func add(_ raw: String, _ agent: Agent, _ at: Date, since first: Date = .distantFuture) {
             let p = (raw as NSString).standardizingPath
             guard p.hasPrefix("/"), isDir(p), directive.isProtected(p) == nil else { return }
             // agent homes and scratch are handled separately
@@ -69,6 +72,7 @@ public enum Footprints {
             if p.hasPrefix("/private/tmp") || p.hasPrefix("/tmp") || p.hasPrefix("/var/folders") || p.hasPrefix("/private/var") { return }
             var w = ws[p] ?? Workspace(path: p, agents: [], lastSeen: .distantPast, sessions: 0, broad: isBroad(p))
             w.agents.insert(agent); w.lastSeen = max(w.lastSeen, at); w.sessions += 1
+            if agent != .you { w.firstSeen = min(w.firstSeen, first) }
             ws[p] = w
         }
 
@@ -78,8 +82,9 @@ public enum Footprints {
             guard let newest = files.max(by: { (mtime($0) ?? .distantPast) < (mtime($1) ?? .distantPast) }),
                   let m = mtime(newest), m >= since else { continue }
             let recent = files.filter { (mtime($0) ?? .distantPast) >= since }.count
+            let first = files.compactMap(birthtime).min() ?? m
             for cwd in grepFirst(newest, key: "\"cwd\":\"", limit: 64 * 1024) {
-                add(cwd, .claude, m)
+                add(cwd, .claude, m, since: first)
                 ws[(cwd as NSString).standardizingPath]?.sessions += max(0, recent - 1)
             }
         }
@@ -93,12 +98,13 @@ public enum Footprints {
                 let f = codexRoot + "/" + rel
                 guard let m = mtime(f), m >= since else { continue }
                 let head = firstLine(f, limit: 32 * 1024)
-                if let cwd = jsonString(head, key: "\"cwd\":\"") { add(cwd, .codex, m) }
+                let first = birthtime(f) ?? m
+                if let cwd = jsonString(head, key: "\"cwd\":\"") { add(cwd, .codex, m, since: first) }
                 if let r = head.range(of: "\"runtime_workspace_roots\":[") {
                     let rest = head[r.upperBound...]
                     if let end = rest.firstIndex(of: "]") {
                         for part in rest[..<end].split(separator: ",") {
-                            add(part.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")), .codex, m)
+                            add(part.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")), .codex, m, since: first)
                         }
                     }
                 }

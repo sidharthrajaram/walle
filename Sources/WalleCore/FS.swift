@@ -100,6 +100,12 @@ public func mtime(_ p: String) -> Date? {
     return Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec))
 }
 
+public func birthtime(_ p: String) -> Date? {
+    var st = stat()
+    guard lstat(p, &st) == 0 else { return nil }
+    return Date(timeIntervalSince1970: Double(st.st_birthtimespec.tv_sec))
+}
+
 // MARK: - Who has what open
 
 /// One `lsof` pass, then prefix lookups. Catches open files *and* process working dirs.

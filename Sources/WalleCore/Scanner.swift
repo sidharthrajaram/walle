@@ -50,7 +50,8 @@ public enum Scanner {
         // Protected paths never even show up as "held back" unless the rule itself flagged them.
         all = all.filter { c in c.action.touched.allSatisfy { directive.isProtected($0) == nil } || !c.cleared }
         // A path inside another candidate is already covered.
-        all.sort { $0.bytes > $1.bytes }
+        // Same size, same path from two rules: keep the safer tier's account of it.
+        all.sort { $0.bytes != $1.bytes ? $0.bytes > $1.bytes : $0.tier < $1.tier }
         var kept: [Candidate] = []
         // Only removals cover what's under them; a git prune or clone-merge of a folder doesn't.
         func removes(_ a: Action) -> [String] {

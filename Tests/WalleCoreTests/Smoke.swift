@@ -162,3 +162,83 @@ final class WalleCoreTests: XCTestCase {
         XCTAssertTrue(hasCodexSnapshots(codexRepo))
     }
 }
+
+final class StaleDepsTests: XCTestCase {
+    var tmp: String!
+    let day: TimeInterval = 86400
+
+    override func setUp() {
+        tmp = (NSTemporaryDirectory() as NSString).appendingPathComponent("walle-deps-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+        tmp = String(cString: realpath(tmp, nil))
+        setenv("WALLE_HOME", tmp + "/home", 1)
+        file("app/package.json"); file("app/package-lock.json"); file("app/src/index.js")
+        file("app/node_modules/big/blob.bin", bytes: 101 << 20)
+        setDates(tmp + "/app", modified: 10 * day)
+        try! FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-15 * day)], ofItemAtPath: deps)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(atPath: tmp)
+        unsetenv("WALLE_HOME")
+    }
+
+    var deps: String { tmp + "/app/node_modules" }
+
+    func file(_ rel: String, bytes: Int = 64) {
+        let p = tmp + "/" + rel
+        try! FileManager.default.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: p, contents: Data(count: bytes))
+    }
+
+    func setDates(_ dir: String, modified ago: TimeInterval) {
+        let e = FileManager.default.enumerator(atPath: dir)!
+        while let rel = e.nextObject() as? String {
+            try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-ago)], ofItemAtPath: dir + "/" + rel)
+        }
+    }
+
+    func scan(agentSince: TimeInterval = 20 * 86400, agents: Set<Agent> = [.claude]) -> [Candidate] {
+        let ctx = Context(directive: Directive(), open: OpenFiles(load: false))
+        ctx.footprint = Footprint(workspaces: [Workspace(path: tmp, agents: agents, lastSeen: Date().addingTimeInterval(-9 * day), sessions: 3,
+                                                         broad: false, firstSeen: Date().addingTimeInterval(-agentSince))],
+                                  scratchRefs: [:], installed: [:])
+        return StaleDepsRule().scan(ctx)
+    }
+
+    func testDepsAnAgentInstalledInAnAbandonedProjectAreReinstallable() {
+        let c = scan()
+        XCTAssertEqual(c.map(\.path), [deps])
+        XCTAssertEqual(c.first?.tier, .regenerable)
+        XCTAssertTrue(c.first?.cleared ?? false, c.first?.proofs.filter { !$0.ok }.map(\.detail).joined(separator: "; ") ?? "")
+
+        let o = Compactor.run(c[0], hold: false, directive: Directive(), open: OpenFiles(load: false))
+        XCTAssertTrue(o.ok, o.note)
+        XCTAssertFalse(exists(deps))
+        XCTAssertTrue(exists(tmp + "/app/package-lock.json"))
+    }
+
+    func testDepsFromBeforeAnyAgentSessionAreNotWallesBusiness() {
+        XCTAssertTrue(scan(agentSince: 12 * day).isEmpty)
+        XCTAssertTrue(scan(agents: [.you]).isEmpty)
+    }
+
+    func testRecentEditToTheProjectHoldsItBack() {
+        file("app/src/index.js")
+        XCTAssertEqual(scan().first?.proofs.filter { !$0.ok }.map(\.check), ["quiet"])
+    }
+
+    func testFileOpenInTheProjectStopsTheDelete() throws {
+        let c = scan()[0]
+        let h = FileHandle(forReadingAtPath: tmp + "/app/src/index.js")!
+        defer { try? h.close() }
+        let o = Compactor.run(c, hold: false, directive: Directive(), open: OpenFiles())
+        XCTAssertFalse(o.ok)
+        XCTAssertTrue(exists(deps))
+    }
+
+    func testNoLockfileMeansYourCall() {
+        try! FileManager.default.removeItem(atPath: tmp + "/app/package-lock.json")
+        XCTAssertEqual(scan().first?.tier, .judgment)
+    }
+}
