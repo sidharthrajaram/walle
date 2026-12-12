@@ -17,6 +17,11 @@ rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$BIN/WalleBar" "$OUT/Contents/MacOS/WalleBar"
 cp "$BIN/walle" "$OUT/Contents/Resources/walle"
+# App icon from the mascot. Cosmetic: if it can't be made, the app still works (generic icon).
+ICON_KEY=""
+if swift scripts/make-icon.swift assets/walle.svg "$OUT/Contents/Resources/AppIcon.icns" >/dev/null 2>&1; then
+  ICON_KEY="<key>CFBundleIconFile</key><string>AppIcon</string>"
+fi
 cat > "$OUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,6 +35,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
+  ${ICON_KEY}
   <key>NSHumanReadableCopyright</key><string>MIT</string>
 </dict></plist>
 PLIST
