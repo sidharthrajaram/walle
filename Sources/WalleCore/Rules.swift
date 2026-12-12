@@ -198,10 +198,21 @@ struct ClaudeTmpRule: Rule {
 
 func repoName(_ gitDir: String) -> String { tilde((gitDir as NSString).deletingLastPathComponent) }
 
+/// Codex snapshots this repo every turn (refs/codex/*: turn-diff checkpoints, older undo checkpoints).
+/// Cheap: no git calls, just the ref namespace, loose or packed.
+func hasCodexSnapshots(_ gitDir: String) -> Bool {
+    if isDir(gitDir + "/refs/codex") { return true }
+    let packed = (try? String(contentsOfFile: gitDir + "/packed-refs", encoding: .utf8)) ?? ""
+    return packed.contains(" refs/codex/")
+}
+
 /// tmp_pack_* / tmp_obj_* / tmp_idx_*: what git leaves when a pack or write dies (often: disk full).
+/// In a repo Codex snapshots, these are almost always Codex's own: before each turn its turn-diff
+/// capture `git add`s the whole folder, big untracked archives included, streams them into a new
+/// pack, and leaves the half-written pack behind when that fails. Every message can leave another.
 struct GitGarbageRule: Rule {
     let id = "git.garbage"
-    let summary = "half-written git packs and objects left by crashed or out-of-space git runs"
+    let summary = "half-written git packs and objects left by crashed or out-of-space git runs (incl. Codex turn snapshots)"
 
     func files(_ gitDir: String) -> [String] {
         let objs = gitDir + "/objects"
@@ -214,8 +225,6 @@ struct GitGarbageRule: Rule {
 
     func scan(_ ctx: Context) -> [Candidate] {
         guard ctx.directive.enabled(id) else { return [] }
-        let writer = ctx.procs
-        _ = writer
         return ctx.repos.compactMap { g in
             let all = files(g)
             // A pack being written right now is fresh and held open. 1h quiet + not open = dead.
@@ -225,14 +234,20 @@ struct GitGarbageRule: Rule {
             let bytes = dead.reduce(Int64(0)) { $0 + measure($1).bytes }
             guard bytes >= 10 * MB else { return nil }
             let newest = dead.compactMap(mtime).max() ?? ctx.now
-            return Candidate(rule: id, title: "\(dead.count) dead git temp file\(dead.count == 1 ? "" : "s")",
-                             path: (g as NSString).deletingLastPathComponent, bytes: bytes, tier: .orphan, agent: .git,
-                             why: "half-written packs from git runs that died, nothing references them",
+            let codex = hasCodexSnapshots(g)
+            let n = "\(dead.count) dead \(codex ? "Codex snapshot" : "git temp") file\(dead.count == 1 ? "" : "s")"
+            var proofs = [Guard.agent(g, ctx) ?? Proof(true, "agent", "repo in an agent workspace")]
+            if codex { proofs.append(Proof(true, "codex", "Codex snapshots this repo every turn (refs/codex/)")) }
+            proofs += [Proof(true, "quiet", "newest is \(age(newest, now: ctx.now)) old (live packs are written continuously)"),
+                       Proof(true, "idle", "no process has any of them open"),
+                       Guard.noWriter(repo: g, ctx), Guard.unprotected(g, ctx)]
+            return Candidate(rule: id, title: n,
+                             path: (g as NSString).deletingLastPathComponent, bytes: bytes, tier: .orphan,
+                             agent: codex ? .codex : .git,
+                             why: codex ? "Codex's per-turn snapshots that died partway; nothing references them"
+                                        : "half-written packs from git runs that died, nothing references them",
                              action: .remove(paths: dead),
-                             proofs: [Guard.agent(g, ctx) ?? Proof(true, "agent", "repo in an agent workspace"),
-                                      Proof(true, "quiet", "newest is \(age(newest, now: ctx.now)) old (live packs are written continuously)"),
-                                      Proof(true, "idle", "no process has any of them open"),
-                                      Guard.noWriter(repo: g, ctx), Guard.unprotected(g, ctx)],
+                             proofs: proofs,
                              newest: newest)
         }
     }
@@ -242,6 +257,12 @@ struct GitGarbageRule: Rule {
             let today = files(g).filter { ctx.now.timeIntervalSince(mtime($0) ?? .distantPast) < 86400 }
             guard today.count >= 3 else { return nil }
             let bytes = today.reduce(Int64(0)) { $0 + measure($1).bytes }
+            if hasCodexSnapshots(g) {
+                return Advisory(title: "Every Codex message re-copies big files in \(repoName(g))",
+                                detail: "Before each turn Codex snapshots the whole folder into git, large archives and outputs included. When a snapshot can't finish it leaves its half-written copy behind: \(today.count) in the last day (\(fmtBytes(bytes))). Each new message can start another.",
+                                fix: "Move big files (archives, datasets, run outputs) out of that folder, or add them to its .gitignore. walle clears the leftovers meanwhile, but only that stops them coming back.",
+                                bytes: bytes, agent: .codex)
+            }
             return Advisory(title: "Git keeps failing to tidy \(repoName(g))",
                             detail: "\(today.count) half-finished files in the last day (\(fmtBytes(bytes))). Each failure leaves one behind, which fills the disk, which makes the next one fail.",
                             fix: "Nothing for you to do. walle cleans the leftovers, and it stops once there's enough free space.",
@@ -338,7 +359,7 @@ struct CodexUndoStoreRule: Rule {
             let info = ctx.info(g)
             guard info.bytes >= 5 * GB, ctx.now.timeIntervalSince(info.newest) < 86400 else { return nil }
             return Advisory(title: "Codex keeps saving copies of \(repoName(g))",
-                            detail: "So it can undo, Codex snapshots the whole folder every turn, big generated files included. Those copies are \(fmtBytes(info.bytes)) and growing.",
+                            detail: "To track and undo each turn's changes, Codex snapshots the whole folder every turn, big generated files included. Those copies are \(fmtBytes(info.bytes)) and growing.",
                             fix: "Move generated files (meshes, zips, run folders) out of that folder, or add them to its .gitignore.",
                             bytes: info.bytes, agent: .codex)
         }
