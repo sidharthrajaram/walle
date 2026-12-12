@@ -21,7 +21,7 @@ public enum Rules {
     /// Only things Claude Code / Codex made. Nothing else on the disk is walle's business.
     public static let all: [Rule] = [
         ClaudeVersionsRule(), ClaudeTmpRule(), ScratchRule(),
-        GitGarbageRule(), GitUnreachableRule(), CodexUndoStoreRule(), CodexWorktreeRule(),
+        GitGarbageRule(), GitUnreachableRule(), CodexUndoStoreRule(), CodexWorktreeRule(), ClaudeWorktreeRule(),
         VersionStoreRule(), SessionStoreRule(), TranscriptRule(),
         DuplicateRule(), StaleWorkRule(),
     ]
@@ -386,6 +386,41 @@ struct CodexWorktreeRule: Rule {
                                      path: wt, bytes: i.bytes, tier: .judgment, agent: .codex,
                                      why: "a finished task's checkout; committed work lives on in the main repo",
                                      action: .remove(paths: [wt]), proofs: proofs, newest: i.newest, newestPath: i.newestPath))
+            }
+        }
+        return out
+    }
+}
+
+/// Claude Code runs sessions in git worktrees (<repo>/.claude/worktrees/<name>).
+/// Finished ones keep a full checkout around.
+struct ClaudeWorktreeRule: Rule {
+    let id = "claude.worktrees"
+    let summary = "Claude Code session worktrees nobody's touched lately (their branches stay)"
+
+    /// `.claude/worktrees` of every repo Claude Code worked in, or worked inside a worktree of.
+    func roots(_ fp: Footprint) -> [String] {
+        let marker = "/.claude/worktrees"
+        return Set(fp.workspaces.filter { $0.agents.contains(.claude) }.map { w in
+            w.path.range(of: marker + "/").map { String(w.path[..<$0.lowerBound]) + marker } ?? w.path + marker
+        }).sorted()
+    }
+
+    func scan(_ ctx: Context) -> [Candidate] {
+        guard ctx.directive.enabled(id) else { return [] }
+        let window = max(ctx.directive.quiet, 72 * 3600)
+        var out: [Candidate] = []
+        for root in roots(ctx.footprint) {
+            for wt in children(root) where isDir(wt) && exists(wt + "/.git") {
+                let i = measure(wt)
+                guard i.bytes >= 20 * MB else { continue }
+                let name = (wt as NSString).lastPathComponent
+                let proofs = [Proof(true, "agent", "Claude Code session worktree (.claude/worktrees/\(name))")]
+                    + Guard.standard(wt, i, ctx, window: window) + [Guard.worktreeSafe(wt)]
+                out.append(Candidate(rule: id, title: "Claude Code worktree \(name)", path: wt, bytes: i.bytes,
+                                     tier: .judgment, agent: .claude,
+                                     why: "a finished session's checkout; its branch and commits stay in the repo",
+                                     action: .removeWorktree(path: wt), proofs: proofs, newest: i.newest, newestPath: i.newestPath))
             }
         }
         return out

@@ -57,6 +57,7 @@ public enum Scanner {
             switch a {
             case .remove(let p): return p
             case .empty(let d): return [d]
+            case .removeWorktree(let p): return [p]
             case .many(let xs): return xs.flatMap(removes)
             default: return []
             }

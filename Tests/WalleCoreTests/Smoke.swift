@@ -162,3 +162,86 @@ final class WalleCoreTests: XCTestCase {
         XCTAssertTrue(hasCodexSnapshots(codexRepo))
     }
 }
+
+final class ClaudeWorktreeTests: XCTestCase {
+    var tmp: String!
+
+    override func setUp() {
+        tmp = canonical((NSTemporaryDirectory() as NSString).appendingPathComponent("walle-wt-\(UUID().uuidString)"))
+        setenv("WALLE_HOME", tmp + "/home", 1)
+        git(["init", "-q", "repo"], in: tmp, mkdir: true)
+        git(["commit", "-q", "--allow-empty", "-m", "init"], in: repo)
+        git(["worktree", "add", "-q", ".claude/worktrees/feat", "-b", "feat"], in: repo)
+        FileManager.default.createFile(atPath: worktree + "/big.bin", contents: Data(count: 21 << 20))
+        git(["add", "big.bin"], in: worktree)
+        git(["commit", "-q", "-m", "work"], in: worktree)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(atPath: tmp)
+        unsetenv("WALLE_HOME")
+    }
+
+    var repo: String { tmp + "/repo" }
+    var worktree: String { repo + "/.claude/worktrees/feat" }
+
+    @discardableResult
+    func git(_ args: [String], in dir: String, mkdir: Bool = false) -> String {
+        if mkdir { try! FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true) }
+        return WalleCore.run("/usr/bin/git", ["-c", "user.name=t", "-c", "user.email=t@t", "-C", dir] + args)
+    }
+
+    func ageAll(_ dir: String, days: Double) {
+        let old = Date().addingTimeInterval(-days * 86400)
+        let e = FileManager.default.enumerator(atPath: dir)!
+        while let rel = e.nextObject() as? String {
+            try? FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: dir + "/" + rel)
+        }
+    }
+
+    func scan() -> [Candidate] {
+        let ctx = Context(directive: Directive(), open: OpenFiles(load: false))
+        ctx.footprint = Footprint(workspaces: [Workspace(path: repo, agents: [.claude], lastSeen: Date(), sessions: 1, broad: false)],
+                                  scratchRefs: [:], installed: [:])
+        return ClaudeWorktreeRule().scan(ctx)
+    }
+
+    func testFinishedWorktreeIsRemovedAndItsBranchFreed() {
+        ageAll(worktree, days: 4)
+        let c = scan()
+        XCTAssertEqual(c.map(\.path), [worktree])
+        XCTAssertTrue(c[0].cleared, c[0].proofs.filter { !$0.ok }.map(\.detail).joined(separator: "; "))
+
+        let o = Compactor.run(c[0], hold: false, directive: Directive(), open: OpenFiles(load: false))
+        XCTAssertTrue(o.ok, o.note)
+        XCTAssertFalse(exists(worktree))
+        XCTAssertFalse(git(["worktree", "list"], in: repo).contains("feat"))
+        XCTAssertEqual(runStatus("/usr/bin/git", ["-C", repo, "checkout", "-q", "feat"]), 0, "the branch and its commits stay")
+    }
+
+    func testHeldWorktreeComesBackWorking() throws {
+        ageAll(worktree, days: 4)
+        let c = scan()[0]
+        XCTAssertTrue(Compactor.run(c, hold: true, directive: Directive(), open: OpenFiles(load: false)).held)
+        XCTAssertFalse(exists(worktree))
+        _ = try Holding.rescue(c.id)
+        XCTAssertEqual(git(["branch", "--show-current"], in: worktree), "feat\n")
+    }
+
+    func testUncommittedWorkHoldsItBack() {
+        FileManager.default.createFile(atPath: worktree + "/notes.md", contents: Data("wip".utf8))
+        ageAll(worktree, days: 4)
+        let c = scan()
+        XCTAssertEqual(c.count, 1)
+        XCTAssertFalse(c[0].cleared)
+        XCTAssertEqual(c[0].proofs.filter { !$0.ok }.map(\.check), ["git"])
+    }
+
+    func testCommitsOnlyThisWorktreeCanReachHoldItBack() {
+        git(["checkout", "-q", "--detach"], in: worktree)
+        git(["commit", "-q", "--allow-empty", "-m", "detached"], in: worktree)
+        ageAll(worktree, days: 4)
+        let c = scan()
+        XCTAssertEqual(c.first?.proofs.filter { !$0.ok }.map(\.check), ["git"])
+    }
+}

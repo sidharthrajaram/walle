@@ -66,6 +66,12 @@ public enum Compactor {
                 var n = 0
                 for s in sets { n += try cloneMerge(keep: s[0], dups: Array(s.dropFirst())) }
                 note = "\(n) files now share storage"
+            case .removeWorktree(let path):
+                if hold {
+                    try perform(.remove(paths: [path]), c, hold: hold, force: force, directive: directive, note: &note, held: &held)
+                } else if runStatus("/usr/bin/git", ["-C", path, "worktree", "remove", path]) != 0 {
+                    throw CompactError.io("git worktree remove refused \(tilde(path))")
+                }
             case .gitPrune(let repo, let expire):
                 let st = runStatus("/usr/bin/git", ["-C", repo, "prune", "--expire=\(expire)"])
                 if st != 0 { throw CompactError.io("git prune exited \(st)") }
@@ -95,7 +101,7 @@ public enum Compactor {
         }
         if c.needsForce && !force { throw CompactError.guardFailed("write-protected; rerun with --force if you mean it") }
         // Quiet window again: something may have been written since the scan.
-        let quietRules: Set<String> = ["agent.scratch", "agent.stale-output", "codex.undo", "codex.worktrees", "agent.transcripts", "analyst.find"]
+        let quietRules: Set<String> = ["agent.scratch", "agent.stale-output", "codex.undo", "codex.worktrees", "claude.worktrees", "agent.transcripts", "analyst.find"]
         if quietRules.contains(c.rule) {
             let window = c.rule == "agent.stale-output" ? directive.staleDays * 86400 : directive.quiet
             for p in touched {

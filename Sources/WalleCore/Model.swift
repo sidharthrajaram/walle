@@ -56,6 +56,8 @@ public enum Action: Codable, Sendable, Equatable {
     case cloneMerge(sets: [[String]])
     /// `git prune --expire=<expire>` in a repository (drops unreachable loose objects).
     case gitPrune(repo: String, expire: String)
+    /// `git worktree remove` a linked worktree: its branch is freed, its commits stay.
+    case removeWorktree(path: String)
     /// Several small actions shown as one row.
     case many([Action])
 
@@ -65,6 +67,7 @@ public enum Action: Codable, Sendable, Equatable {
         case .empty: return "empty"
         case .cloneMerge: return "clone-merge"
         case .gitPrune: return "git prune"
+        case .removeWorktree: return "worktree remove"
         case .many: return "batch"
         }
     }
@@ -76,6 +79,7 @@ public enum Action: Codable, Sendable, Equatable {
         case .empty(let d): return [d]
         case .cloneMerge(let s): return s.flatMap { $0 }
         case .gitPrune(let r, _): return [r]
+        case .removeWorktree(let p): return [p]
         case .many(let a): return a.flatMap(\.touched)
         }
     }

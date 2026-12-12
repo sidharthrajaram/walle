@@ -112,6 +112,17 @@ public enum Guard {
         return Proof(false, "git", "\(dirty) uncommitted and \(unpushed) unpushed change\(dirty + unpushed == 1 ? "" : "s") inside, salvage first")
     }
 
+    /// A linked worktree can go once nothing is uncommitted and a branch or tag still reaches HEAD.
+    public static func worktreeSafe(_ work: String) -> Proof {
+        let dirty = run("/usr/bin/git", ["--no-optional-locks", "-C", work, "status", "--porcelain"], timeout: 30)
+            .split(separator: "\n").count
+        if dirty > 0 { return Proof(false, "git", "\(dirty) uncommitted change\(dirty == 1 ? "" : "s") inside, salvage first") }
+        let reached = run("/usr/bin/git", ["-C", work, "for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname:short)",
+                                           "refs/heads", "refs/tags"], timeout: 30).trimmingCharacters(in: .whitespacesAndNewlines)
+        if reached.isEmpty { return Proof(false, "git", "no branch or tag reaches its HEAD, those commits would be lost") }
+        return Proof(true, "git", "all committed; \(reached) keeps its commits")
+    }
+
     public static func writable(_ info: TreeInfo, allowed: Bool) -> Proof? {
         guard info.readOnly > 0 else { return nil }
         if allowed { return Proof(true, "writable", "\(info.readOnly) read-only files; you allowed walle to unlock them") }
