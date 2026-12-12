@@ -1,6 +1,6 @@
 {
   "name": "walle",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Cleans up after your coding agents: finds the disk space Claude Code and Codex leave behind, proves nothing needs it, and asks before deleting anything. No hooks, no prompt injection.",
   "author": { "name": "Sidharth Rajaram", "url": "https://github.com/sidharthrajaram" },
   "homepage": "https://github.com/sidharthrajaram/walle",
