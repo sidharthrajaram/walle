@@ -66,6 +66,12 @@ public enum Compactor {
                 var n = 0
                 for s in sets { n += try cloneMerge(keep: s[0], dups: Array(s.dropFirst())) }
                 note = "\(n) files now share storage"
+            case .removeDockerImage(let id):
+                if hold { throw CompactError.guardFailed("Docker images can't go to the holding bay") }
+                guard let docker = DockerImageRule.docker, runStatus(docker, ["image", "rm", id]) == 0 else {
+                    throw CompactError.io("docker refused to remove \(id.prefix(19))")
+                }
+                note = "the space comes back inside Docker's VM disk"
             case .gitPrune(let repo, let expire):
                 let st = runStatus("/usr/bin/git", ["-C", repo, "prune", "--expire=\(expire)"])
                 if st != 0 { throw CompactError.io("git prune exited \(st)") }
@@ -83,6 +89,13 @@ public enum Compactor {
     }
 
     static func recheck(_ c: Candidate, directive: Directive, open: OpenFiles, force: Bool) throws {
+        if case .removeDockerImage(let id) = c.action {
+            guard let docker = DockerImageRule.docker, runStatus(docker, ["image", "inspect", id]) == 0 else { throw CompactError.notFound(id) }
+            if !WalleCore.run(docker, ["ps", "-aq", "--filter", "ancestor=\(id)"], timeout: 30).isEmpty {
+                throw CompactError.guardFailed("a container uses \(id.prefix(19)) now")
+            }
+            return
+        }
         let touched = c.action.touched
         guard touched.contains(where: exists) else { throw CompactError.notFound(c.path) }
         for p in touched {

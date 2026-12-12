@@ -56,6 +56,8 @@ public enum Action: Codable, Sendable, Equatable {
     case cloneMerge(sets: [[String]])
     /// `git prune --expire=<expire>` in a repository (drops unreachable loose objects).
     case gitPrune(repo: String, expire: String)
+    /// `docker image rm` (never forced: Docker itself refuses while a container uses it).
+    case removeDockerImage(id: String)
     /// Several small actions shown as one row.
     case many([Action])
 
@@ -65,6 +67,7 @@ public enum Action: Codable, Sendable, Equatable {
         case .empty: return "empty"
         case .cloneMerge: return "clone-merge"
         case .gitPrune: return "git prune"
+        case .removeDockerImage: return "docker image rm"
         case .many: return "batch"
         }
     }
@@ -76,6 +79,7 @@ public enum Action: Codable, Sendable, Equatable {
         case .empty(let d): return [d]
         case .cloneMerge(let s): return s.flatMap { $0 }
         case .gitPrune(let r, _): return [r]
+        case .removeDockerImage: return []
         case .many(let a): return a.flatMap(\.touched)
         }
     }

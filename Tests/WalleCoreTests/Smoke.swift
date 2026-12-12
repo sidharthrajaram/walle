@@ -162,3 +162,83 @@ final class WalleCoreTests: XCTestCase {
         XCTAssertTrue(hasCodexSnapshots(codexRepo))
     }
 }
+
+final class DockerImageTests: XCTestCase {
+    var tmp: String!
+    let tag = "walle-test-\(UUID().uuidString.prefix(8).lowercased())"
+
+    override func setUpWithError() throws {
+        try XCTSkipUnless(DockerImageRule.docker != nil && DockerImageRule.daemonUp(), "needs a running Docker daemon")
+        tmp = (NSTemporaryDirectory() as NSString).appendingPathComponent("walle-docker-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: tmp + "/ctx", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: tmp + "/claude/proj", withIntermediateDirectories: true)
+        try "FROM scratch\nCOPY f /f\n".write(toFile: tmp + "/ctx/Dockerfile", atomically: true, encoding: .utf8)
+        setenv("WALLE_HOME", tmp + "/home", 1)
+    }
+
+    override func tearDown() {
+        sh("docker rm -f \(tag)-c; (docker image ls -q --filter reference='\(tag)*'; docker image ls -aq --filter label=walle-test=\(tag)) | xargs docker image rm -f")
+        if let tmp { try? FileManager.default.removeItem(atPath: tmp) }
+        unsetenv("WALLE_HOME")
+    }
+
+    @discardableResult
+    func sh(_ cmd: String) -> String { WalleCore.run("/bin/sh", ["-c", cmd + " 2>&1"], timeout: 300) }
+
+    /// Builds an image with fresh content; what docker printed lands in a Claude transcript if `byAgent`.
+    func build(_ name: String?, byAgent: Bool, legacy: Bool = false) -> String {
+        sh("head -c 11000000 /dev/urandom > '\(tmp!)/ctx/f'")
+        let out = sh("cd '\(tmp!)/ctx' && \(legacy ? "DOCKER_BUILDKIT=0 docker build" : "docker build --label walle-test=\(tag)") --iidfile ../iid \(name.map { "-t \($0)" } ?? "") .")
+        if byAgent {
+            let line = try! JSONSerialization.data(withJSONObject: ["type": "tool_result", "content": out])
+            let h = FileHandle(forWritingAtPath: tmp + "/claude/proj/s.jsonl") ?? {
+                FileManager.default.createFile(atPath: tmp + "/claude/proj/s.jsonl", contents: nil)
+                return FileHandle(forWritingAtPath: tmp + "/claude/proj/s.jsonl")!
+            }()
+            h.seekToEndOfFile(); h.write(line + Data("\n".utf8)); try? h.close()
+        }
+        return try! String(contentsOfFile: tmp + "/iid", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func scan() -> [Candidate] {
+        var d = Directive(); d.quietHours = 0
+        let ctx = Context(directive: d, open: OpenFiles(load: false))
+        return DockerImageRule(sources: [(tmp + "/claude", .claude)]).scan(ctx)
+    }
+
+    func testOnlyImagesAnAgentBuiltAreProposed() {
+        let untagged = build(nil, byAgent: true)
+        let current = build("\(tag):app", byAgent: true)
+        let legacy = build("\(tag):legacy", byAgent: true, legacy: true)
+        let yours = build("\(tag):yours", byAgent: false)
+
+        let found = scan()
+        func row(_ id: String) -> Candidate? { found.first { $0.action == .removeDockerImage(id: id) } }
+        XCTAssertEqual(row(untagged)?.tier, .orphan)
+        XCTAssertEqual(row(current)?.tier, .judgment)
+        XCTAssertNotNil(row(legacy))
+        XCTAssertNil(row(yours))
+        XCTAssertEqual(row(untagged)?.cleared, true)
+
+        let o = Compactor.run(row(untagged)!, hold: false, directive: Directive(), open: OpenFiles(load: false))
+        XCTAssertTrue(o.ok, o.note)
+        XCTAssertNotEqual(runStatus("/bin/sh", ["-c", "docker image inspect \(untagged)"]), 0)
+        XCTAssertEqual(runStatus("/bin/sh", ["-c", "docker image inspect \(yours)"]), 0)
+    }
+
+    func testAnImageAContainerUsesIsHeldBack() {
+        let id = build("\(tag):app", byAgent: true)
+        sh("docker create --name \(tag)-c \(tag):app /f")
+        let c = scan().first { $0.action == .removeDockerImage(id: id) }
+        XCTAssertEqual(c?.proofs.filter { !$0.ok }.map(\.check), ["unused"])
+        XCTAssertFalse(Compactor.run(c!, hold: false, directive: Directive(), open: OpenFiles(load: false)).ok)
+        XCTAssertEqual(runStatus("/bin/sh", ["-c", "docker image inspect \(id)"]), 0)
+    }
+
+    func testHoldingBayCannotTakeAnImage() {
+        let id = build("\(tag):app", byAgent: true)
+        let c = scan().first { $0.action == .removeDockerImage(id: id) }!
+        XCTAssertFalse(Compactor.run(c, hold: true, directive: Directive(), open: OpenFiles(load: false)).ok)
+        XCTAssertEqual(runStatus("/bin/sh", ["-c", "docker image inspect \(id)"]), 0)
+    }
+}

@@ -62,7 +62,7 @@ public enum Scanner {
             }
         }
         for c in all where !kept.contains(where: { k in
-            removes(k.action).contains { t in c.action.touched.allSatisfy { $0 == t || $0.hasPrefix(t + "/") } }
+            removes(k.action).contains { t in !c.action.touched.isEmpty && c.action.touched.allSatisfy { $0 == t || $0.hasPrefix(t + "/") } }
         }) { kept.append(c) }
 
         var ready = Scanner.group(kept.filter(\.cleared))

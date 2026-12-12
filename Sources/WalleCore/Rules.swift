@@ -23,7 +23,7 @@ public enum Rules {
         ClaudeVersionsRule(), ClaudeTmpRule(), ScratchRule(),
         GitGarbageRule(), GitUnreachableRule(), CodexUndoStoreRule(), CodexWorktreeRule(),
         VersionStoreRule(), SessionStoreRule(), TranscriptRule(),
-        DuplicateRule(), StaleWorkRule(),
+        DuplicateRule(), StaleWorkRule(), DockerImageRule(),
     ]
 }
 
@@ -538,5 +538,82 @@ struct StaleWorkRule: Rule {
             visit(w.path, 1)
         }
         return out
+    }
+}
+
+// MARK: - docker images
+
+/// Images Claude Code or Codex built: docker's own build output in their transcript names the image ID.
+struct DockerImageRule: Rule {
+    let id = "docker.images"
+    let summary = "Docker images Claude Code or Codex built that no container uses"
+    let deep = true
+    var sources = Footprints.transcripts
+
+    static let docker = which("docker")
+    /// What `docker build` prints just before the image ID: BuildKit with and without attestations,
+    /// BuildKit on the classic image store, and the legacy builder (12-character ID).
+    static let markers = ["exporting manifest list sha256:", "exporting manifest sha256:", "writing image sha256:", "Successfully built "]
+
+    static func daemonUp() -> Bool {
+        guard let docker else { return false }
+        return !run(docker, ["info", "--format", "{{.ServerVersion}}"], timeout: 10).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    struct DiskUsage: Decodable { let Images: [Image] }
+    struct Image: Decodable { let ID, Repository, Tag, CreatedAt, UniqueSize, Containers: String }
+
+    /// Image ID (full, or the legacy builder's 12 characters) → the agent whose transcript shows the build.
+    func built() -> [String: Agent] {
+        var out: [String: Agent] = [:]
+        Footprints.transcriptTokens(days: 60, after: Self.markers, allowed: Set("0123456789abcdef".utf8), sources: sources) { _, hex, agent in
+            if hex.count == 64 || hex.count == 12 { out[hex] = out[hex] ?? agent }
+        }
+        return out
+    }
+
+    func scan(_ ctx: Context) -> [Candidate] {
+        guard ctx.directive.enabled(id), let docker = Self.docker, Self.daemonUp() else { return [] }
+        let built = built()
+        guard !built.isEmpty,
+              let df = try? JSONDecoder().decode(DiskUsage.self, from: Data(run(docker, ["system", "df", "-v", "--format", "json"], timeout: 120).utf8))
+        else { return [] }
+        return df.Images.compactMap { candidate($0, built, ctx) }
+    }
+
+    func candidate(_ img: Image, _ built: [String: Agent], _ ctx: Context) -> Candidate? {
+        let hex = String(img.ID.dropFirst("sha256:".count))
+        guard let agent = built[hex] ?? built[String(hex.prefix(12))] else { return nil }
+        let bytes = Self.bytes(img.UniqueSize)
+        guard bytes >= 10 * MB else { return nil }
+        let short = String(hex.prefix(12))
+        let tagged = img.Tag != "<none>"
+        let created = Self.date(img.CreatedAt) ?? ctx.now
+        let quiet = ctx.now.timeIntervalSince(created) >= ctx.directive.quiet
+        let users = Int(img.Containers) ?? 1
+        return Candidate(rule: id, title: tagged ? "image \(img.Repository):\(img.Tag)" : "untagged image \(short)",
+                         path: "docker image \(short)", bytes: bytes, tier: tagged ? .judgment : .orphan, agent: agent,
+                         why: tagged ? "an image \(agent.label) built; rebuilding it needs its Dockerfile"
+                                     : "an untagged build: no tag or container points to it",
+                         action: .removeDockerImage(id: img.ID),
+                         proofs: [Proof(true, "agent", "a \(agent.label) transcript has docker's build output naming \(short)"),
+                                  Proof(quiet, "quiet", "built \(age(created, now: ctx.now)) ago"),
+                                  users == 0 ? Proof(true, "unused", "no container, running or stopped, uses it")
+                                             : Proof(false, "unused", "\(users) container\(users == 1 ? "" : "s") use it")],
+                         newest: created)
+    }
+
+    /// docker's sizes: "2.572kB", "1.2GB", "0B" (powers of 1000).
+    static func bytes(_ s: String) -> Int64 {
+        let units: [(String, Double)] = [("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("kB", 1e3), ("B", 1)]
+        guard let (u, m) = units.first(where: { s.hasSuffix($0.0) }), let v = Double(s.dropLast(u.count)) else { return 0 }
+        return Int64(v * m)
+    }
+
+    static func date(_ s: String) -> Date? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        return f.date(from: String(s.prefix(25)))
     }
 }

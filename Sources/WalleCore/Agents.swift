@@ -133,14 +133,26 @@ public enum Footprints {
     }
 
     /// /tmp and $TMPDIR entries that recent agent transcripts mention, i.e. ones an agent made or used.
-    /// memmem over the raw bytes: gigabytes of session logs in a couple of seconds.
     static func scratchRefs(days: Double) -> [String: Agent] {
         var refs: [String: Agent] = [:]
-        let since = Date().addingTimeInterval(-days * 86400)
-        let needles = ["/tmp/", "/T/"]
         let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@+-".utf8)
         let tmpdir = canonical((NSTemporaryDirectory() as NSString).standardizingPath)
-        let sources: [(String, Agent)] = [(expand("~/.claude/projects"), .claude), (expand("~/.codex/sessions"), .codex)]
+        transcriptTokens(days: days, after: ["/tmp/", "/T/"], allowed: allowed) { needle, name, agent in
+            let key = needle == "/tmp/" ? "/private/tmp/" + name : tmpdir + "/" + name
+            refs[key] = refs[key] ?? agent
+        }
+        // Only names that exist right now, and not app-owned temp (a transcript *mentioning*
+        // Fusion's or an app's temp folder doesn't make it agent output).
+        return refs.filter { exists($0.key) && !appOwned(($0.key as NSString).lastPathComponent) }
+    }
+
+    public static let transcripts: [(String, Agent)] = [(expand("~/.claude/projects"), .claude), (expand("~/.codex/sessions"), .codex)]
+
+    /// Each run of `allowed` bytes that follows a needle in transcripts written within `days`.
+    /// memmem over the raw bytes: gigabytes of session logs in a couple of seconds.
+    static func transcriptTokens(days: Double, after needles: [String], allowed: Set<UInt8>,
+                                 sources: [(String, Agent)] = transcripts, _ found: (String, String, Agent) -> Void) {
+        let since = Date().addingTimeInterval(-days * 86400)
         for (dir, agent) in sources where isDir(dir) {
             guard let e = FileManager.default.enumerator(atPath: dir) else { continue }
             while let rel = e.nextObject() as? String {
@@ -160,12 +172,7 @@ public enum Footprints {
                             let p = base.assumingMemoryBound(to: UInt8.self)
                             while end < n, allowed.contains(p[end]) { end += 1 }
                             if end > start + nb.count {
-                                let name = String(decoding: UnsafeRawBufferPointer(start: base + start + nb.count, count: end - start - nb.count), as: UTF8.self)
-                                if needle == "/tmp/" {
-                                    refs["/private/tmp/" + name] = refs["/private/tmp/" + name] ?? agent
-                                } else {
-                                    refs[tmpdir + "/" + name] = refs[tmpdir + "/" + name] ?? agent
-                                }
+                                found(needle, String(decoding: UnsafeRawBufferPointer(start: base + start + nb.count, count: end - start - nb.count), as: UTF8.self), agent)
                             }
                             off = end
                         }
@@ -173,9 +180,6 @@ public enum Footprints {
                 }
             }
         }
-        // Only names that exist right now, and not app-owned temp (a transcript *mentioning*
-        // Fusion's or an app's temp folder doesn't make it agent output).
-        return refs.filter { exists($0.key) && !appOwned(($0.key as NSString).lastPathComponent) }
     }
 
     /// Reverse-DNS names (com.apple.foo, com.openai.sky…) and known app temp dirs belong to apps.
